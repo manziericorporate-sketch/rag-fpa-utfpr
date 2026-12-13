@@ -1,0 +1,4 @@
+# Dependências apenas para executar a ESTRUTURA (esqueleto) em Streamlit.
+# As bibliotecas dos requisitos R1 a R6 (embedding, Pinecone, google-genai,
+# Ragas/TruLens etc.) serão adicionadas pelo aluno durante a implementação.
+streamlit>=1.46
