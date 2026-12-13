@@ -1,4 +1,4 @@
-"""RAG FP&A UTFPR v2.0 — pipeline independente por turno."""
+"""RAG FP&A UTFPR v2.1 — pipeline independente por turno."""
 from __future__ import annotations
 
 import os
@@ -95,12 +95,13 @@ REFUSAL = "Não encontrei informação suficiente nos trechos recuperados do doc
 
 
 def setting(name: str, default: str = "") -> str:
-    if os.getenv(name):
-        return os.environ[name]
     try:
-        return str(st.secrets.get(name, default))
+        value = st.secrets.get(name)
+        if value:
+            return str(value).strip()
     except Exception:
-        return default
+        pass
+    return os.getenv(name, default).strip()
 
 
 def carregar_credenciais() -> bool:
@@ -117,9 +118,52 @@ def carregar_modelo_embedding() -> Any:
     return genai.Client(api_key=setting("GEMINI_API_KEY"), http_options=types.HttpOptions(timeout=60000))
 
 
+class FalhaIntegracao(RuntimeError):
+    """Erro com mensagem sanitizada, apropriada para a interface pública."""
+
+
+def diagnostico_seguro(exc: Exception) -> str:
+    # Nunca publica o corpo da resposta, URLs, headers ou credenciais.
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = None
+    hints = {
+        400: "Requisição inválida: verificar modelo, parâmetros e região.",
+        401: "Autenticação recusada.",
+        403: "Acesso negado: verificar permissões e restrições da chave.",
+        404: "Modelo ou recurso não encontrado.",
+        429: "Cota ou limite de requisições atingido; verificar limites e faturamento.",
+        500: "Falha interna do serviço.",
+        503: "Serviço temporariamente indisponível.",
+    }
+    raw = str(exc).upper()
+    tags = ("API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "RESOURCE_EXHAUSTED",
+            "FAILED_PRECONDITION", "PERMISSION_DENIED", "NOT_FOUND",
+            "INVALID_ARGUMENT", "UNAUTHENTICATED")
+    detected = [tag for tag in tags if tag in raw]
+    if "USER LOCATION" in raw or "LOCATION IS NOT SUPPORTED" in raw:
+        detected.append("REGIAO_NAO_SUPORTADA")
+    if "BILLING" in raw:
+        detected.append("VERIFICAR_FATURAMENTO")
+    if "QUOTA" in raw:
+        detected.append("VERIFICAR_COTA")
+    return f"{type(exc).__name__} | HTTP {code if code is not None else 'não informado'} | " + (", ".join(detected) + " | " if detected else "") + hints.get(code, "Verifique a configuração do serviço indicado.")
+
+
+def etapa(nome: str, fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except FalhaIntegracao:
+        raise
+    except Exception as exc:
+        raise FalhaIntegracao(nome + ": " + diagnostico_seguro(exc)) from None
+
+
 def vetorizar(client: Any, textos: list[str], query: bool = False) -> list[list[float]]:
     from google.genai import types
-    result = client.models.embed_content(model=EMBED_MODEL, contents=textos,
+    result = etapa("R1 Gemini Embedding", client.models.embed_content, model=EMBED_MODEL, contents=textos,
         config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY" if query else "RETRIEVAL_DOCUMENT", output_dimensionality=DIM))
     vectors = []
     for item in result.embeddings:
@@ -281,15 +325,15 @@ def avaliar_resposta(pergunta: str, resposta: str, trechos: list[Trecho]) -> Ava
 def inicializar_pipeline(pdf_url: str) -> PipelineRAG:
     if not carregar_credenciais():
         raise PermissionError("Configure GEMINI_API_KEY e PINECONE_API_KEY")
-    texto, mapa = carregar_texto_pdf(pdf_url)
-    chunks = gerar_chunks(texto, mapa)
+    texto, mapa = etapa("Leitura do PDF", carregar_texto_pdf, pdf_url)
+    chunks = etapa("R2 Chunking", gerar_chunks, texto, mapa)
     fingerprint = hashlib.sha256(json.dumps([EMBED_MODEL,DIM,chunks], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:24]
     namespace = "janelamento-v2-" + fingerprint
-    client = carregar_modelo_embedding()
-    index = conectar_indice_vetorial()
-    reused = indice_vetorial_existe(index, namespace, len(chunks))
+    client = etapa("R1 Cliente Gemini", carregar_modelo_embedding)
+    index = etapa("R3 Conexão Pinecone", conectar_indice_vetorial)
+    reused = etapa("R3 Consulta do índice", indice_vetorial_existe, index, namespace, len(chunks))
     if not reused:
-        indexar_chunks(chunks, client, index, namespace)
+        etapa("R3 Indexação", indexar_chunks, chunks, client, index, namespace)
     return PipelineRAG(pdf_url, client, index, len(chunks), "Índice reaproveitado" if reused else "Índice criado", namespace, sum(len(c["texto"]) for c in chunks)/len(chunks))
 
 
@@ -366,6 +410,7 @@ def renderizar_mensagem(msg: dict[str, Any]) -> None:
 def renderizar_sidebar(pipeline: PipelineRAG | None, chave_ok: bool) -> None:
     with st.sidebar:
         st.header("Configuração do Sistema RAG")
+        st.caption("Versão 2.1 — diagnóstico de integração")
         st.subheader("Documento PDF configurado")
         st.code(PDF_URL, language=None, wrap_lines=True)
         st.caption(f"Status da indexação: {pipeline.status if pipeline else 'não inicializada'}")
@@ -412,7 +457,8 @@ def main() -> None:
         with st.spinner("Preparando o documento e a base vetorial..."):
             pipeline = inicializar_pipeline(PDF_URL)
     except Exception as erro:  # falha de download, de conexão com o Pinecone etc.
-        st.error(f"Não foi possível preparar o documento: {type(erro).__name__}. Verifique credenciais, índice e conexão.")
+        detalhe = str(erro) if isinstance(erro, FalhaIntegracao) else diagnostico_seguro(erro)
+        st.error(f"Não foi possível preparar o documento: {detalhe}")
 
     renderizar_sidebar(pipeline, chave_ok)
 
@@ -425,7 +471,7 @@ def main() -> None:
     for msg in st.session_state.mensagens:
         renderizar_mensagem(msg)
 
-    pergunta = st.chat_input("Digite sua pergunta sobre o documento PDF...")
+    pergunta = st.chat_input("Digite sua pergunta sobre o documento PDF...", disabled=pipeline is None)
     if not pergunta:
         return
 
